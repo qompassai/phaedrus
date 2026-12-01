@@ -3,7 +3,7 @@
   "name": "ai.qompass/phaedrus",
   "title": "Phaedrus",
   "description": "Research-feed MCP server: literature-watch findings, watchlist, and revenue-candidate drafts.",
-  "version": "1.0.0",
+  "version": "0.4.0",
   "websiteUrl": "https://qompass.ai/solutions/phaedrus/",
   "repository": {
     "url": "https://github.com/qompassai/phaedrus",
