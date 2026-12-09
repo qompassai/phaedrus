@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "phaedrus"
+abstract: "Research-feed MCP server: literature-watch findings, watchlist, and revenue-candidate drafts."
+authors:
+  - name: "Qompass AI"
+version: 0.4.0
+date-released: 2026-12-08
+repository-code: "https://github.com/Qompass/phaedrus"
+license: Apache-2.0
