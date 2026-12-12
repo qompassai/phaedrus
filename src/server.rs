@@ -41,7 +41,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, Tool,
+    ResourceContents, ServerCapabilities, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
@@ -59,20 +59,44 @@ pub struct Config {
     pub lupin_root: PathBuf,
 }
 
+/// The fleet tool-annotation idiom: every tool carries a title and
+/// all four behaviour hints. Classifications are from the handlers
+/// below: the seven read tools only load the store (or lupin's
+/// registry) from disk; `research_submit` is the one write — it
+/// appends a candidate to the scan inbox and never overwrites, but
+/// a repeated candidate filing appends again, so it is additive,
+/// not idempotent. All tools are closed-world (local files only).
+fn annotations(
+    title: &str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+) -> ToolAnnotations {
+    ToolAnnotations::from_raw(
+        Some(title.to_owned()),
+        Some(read_only),
+        Some(destructive),
+        Some(idempotent),
+        Some(false),
+    )
+}
+
 /// The tool catalog: names, descriptions, and input schemas are the
 /// baseline's, byte-for-byte — rmcp accepts raw schemas, so no
 /// schemars translation stands between the baseline and the wire.
 fn tool_definitions() -> Vec<Tool> {
-    let specs: Vec<(&str, &str, Value)> = vec![
+    let specs: Vec<(&str, &str, Value, ToolAnnotations)> = vec![
         (
             "finding_list",
             "List curated findings, optionally filtered by system.",
             json!({"type": "object", "properties": {"system": {"type": "string"}}}),
+            annotations("List findings", true, false, true),
         ),
         (
             "finding_get",
             "Get one curated finding by id.",
             json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+            annotations("Get finding", true, false, true),
         ),
         (
             "research_submit",
@@ -83,41 +107,49 @@ fn tool_definitions() -> Vec<Tool> {
                 "source": {"type": "string"}, "summary": {"type": "string"},
                 "ref": {"type": "string"}},
                 "required": ["kind", "system", "title", "source", "summary"]}),
+            annotations("Submit research candidate", false, false, false),
         ),
         (
             "query_status",
             "Correlate a filed research query with its curated answer: pass the query id returned by research_submit (or the caller ref filed with it) and get its state — pending, or answered with the curated finding id(s) that answer it.",
             json!({"type": "object", "properties": {
                 "id": {"type": "string"}, "ref": {"type": "string"}}}),
+            annotations("Query status", true, false, true),
         ),
         (
             "watchlist_list",
             "List the watchlist (per-system venues and terms).",
             json!({"type": "object", "properties": {"system": {"type": "string"}}}),
+            annotations("List watchlist", true, false, true),
         ),
         (
             "capability_context",
             "Read lupin's capability registry (read-only) as planning vocabulary: capability ids + names, optionally keyword-filtered.",
             json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+            annotations("Capability context", true, false, true),
         ),
         (
             "revenue_candidate_draft",
             "Draft a lupin opportunity_submit payload for a revenue-shaped finding. Drafts only — this server never writes lupin's files.",
             json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+            annotations("Draft revenue candidate", true, false, true),
         ),
         (
             "feed_summary",
             "Counts: findings by system/kind, systems watched, parse health.",
             json!({"type": "object", "properties": {}}),
+            annotations("Feed summary", true, false, true),
         ),
     ];
     specs
         .into_iter()
-        .map(|(name, description, schema)| {
+        .map(|(name, description, schema, annotations)| {
             let Value::Object(map) = schema else {
                 unreachable!("catalog schemas are objects");
             };
-            Tool::new(name, description, map)
+            let mut tool = Tool::new(name, description, map);
+            tool.annotations = Some(annotations);
+            tool
         })
         .collect()
 }
