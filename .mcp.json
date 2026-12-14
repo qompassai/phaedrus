@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "phaedrus": {
+      "command": "/opt/phaedrus/bin/phaedrus",
+      "args": []
+    }
+  }
+}

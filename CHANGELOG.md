@@ -1,4 +1,7 @@
 # Changelog
+## Unreleased
+
+- Fleet shape cure (2026-12-11): agent card invocation now names the installed member `/opt/phaedrus/bin/phaedrus` (was `~/.cargo/bin/phaedrus`) — the /opt card already carried the cure; this commits it back to the repo of record. No code change.
 
 ## 1.0.0 — 2026-10-31
 
