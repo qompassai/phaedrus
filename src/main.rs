@@ -21,13 +21,16 @@
 //! correlates an id or ref with its curated answer. Curation
 //! stays human; the server only makes the linkage addressable.
 //!
-//! Usage: `phaedrus [--root <dir>] [--lupin-root <dir>]`. The roots
-//! default to `$RESEARCH_ROOT` / `$LUPIN_ROOT`, then
+//! Usage: `phaedrus [--config <path>] [--root <dir>]
+//! [--lupin-root <dir>]`. The roots resolve flag >
+//! `$RESEARCH_ROOT` / `$LUPIN_ROOT` > the XDG config file's
+//! `root` / `lupin_root` (see `config`), then
 //! `$HOME/workspace/research-feed-20261019` and
 //! `$HOME/workspace/revenue-alignment-20261019`.
 
 #![forbid(unsafe_code)]
 
+mod config;
 mod guard;
 mod server;
 mod store;
@@ -36,22 +39,55 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use config::FileConfig;
 use rmcp::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use server::Config;
 use tokio::sync::Mutex;
 
-/// Duplex buffer between the era guard and the SDK service. Request
-/// lines can reach the 4 MiB line bound; the SDK consumes
-/// incrementally, so this only needs to cover response bursts.
-const DUPLEX_BUFFER_BYTES: usize = 1024 * 1024;
+/// The resolved launch configuration: the store roots plus the
+/// transport/runtime settings the config file also carries.
+struct Launch {
+    cfg: Config,
+    duplex_buffer_bytes: usize,
+    worker_threads: usize,
+}
 
-/// Parse the baseline's CLI: `--root`, `--lupin-root`, the
-/// `RESEARCH_ROOT` / `LUPIN_ROOT` fallbacks, unknown args warned
-/// about and ignored (the baseline's behavior).
-fn parse_config(args: &[String]) -> Config {
-    let mut root: Option<PathBuf> = std::env::var_os("RESEARCH_ROOT").map(PathBuf::from);
-    let mut lupin_root: Option<PathBuf> = std::env::var_os("LUPIN_ROOT").map(PathBuf::from);
+/// Extract the `--config <path>` flag (and its `--config=<path>`
+/// form) from the argument list, removing it. A flag with no
+/// value is a startup error, not a silent default.
+fn take_config_flag(args: &mut Vec<String>) -> Result<Option<PathBuf>, String> {
+    let mut found: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--config" {
+            if index + 1 >= args.len() {
+                return Err("--config requires a value".to_string());
+            }
+            found = Some(PathBuf::from(args[index + 1].clone()));
+            args.drain(index..=index + 1);
+        } else if let Some(value) = args[index].strip_prefix("--config=") {
+            found = Some(PathBuf::from(value.to_string()));
+            args.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    Ok(found)
+}
+
+/// Parse the baseline's CLI over the config file: `--root`,
+/// `--lupin-root`, the `RESEARCH_ROOT` / `LUPIN_ROOT`
+/// fallbacks, the file's `root` / `lupin_root`, then the
+/// compiled-in home defaults; unknown args warned about and
+/// ignored (the baseline's behavior).
+fn parse_config(args: &[String], file: &FileConfig) -> Launch {
+    let mut root: Option<PathBuf> = std::env::var_os("RESEARCH_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| file.root.clone());
+    let mut lupin_root: Option<PathBuf> = std::env::var_os("LUPIN_ROOT")
+        .map(PathBuf::from)
+        .or_else(|| file.lupin_root.clone());
     let mut argv = args.iter();
     while let Some(arg) = argv.next() {
         match arg.as_str() {
@@ -66,14 +102,18 @@ fn parse_config(args: &[String]) -> Config {
     let root = root.unwrap_or_else(|| home.join("workspace").join("research-feed-20261019"));
     let lupin_root =
         lupin_root.unwrap_or_else(|| home.join("workspace").join("revenue-alignment-20261019"));
-    Config { root, lupin_root }
+    Launch {
+        cfg: Config { root, lupin_root },
+        duplex_buffer_bytes: file.duplex_buffer_bytes,
+        worker_threads: file.worker_threads,
+    }
 }
 
 /// Wire the pieces together: the guard owns stdio, the SDK service
 /// sits behind an in-process duplex, and a pump copies its responses
 /// back to stdout through the same lock the guard writes with.
-async fn run(cfg: Config) -> std::io::Result<()> {
-    let (client_side, server_side) = tokio::io::duplex(DUPLEX_BUFFER_BYTES);
+async fn run(cfg: Config, duplex_buffer_bytes: usize) -> std::io::Result<()> {
+    let (client_side, server_side) = tokio::io::duplex(duplex_buffer_bytes);
     let (server_read, server_write) = tokio::io::split(server_side);
     let (client_read, client_write) = tokio::io::split(client_side);
     let stdout: guard::SharedStdout = Arc::new(Mutex::new(tokio::io::stdout()));
@@ -122,10 +162,25 @@ async fn run(cfg: Config) -> std::io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cfg = parse_config(&args);
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let config_path = match take_config_flag(&mut args) {
+        Ok(Some(path)) => path,
+        Ok(None) => config::default_config_path(),
+        Err(e) => {
+            eprintln!("phaedrus: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let file = match FileConfig::load(&config_path) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("phaedrus: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let launch = parse_config(&args, &file);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(launch.worker_threads)
         .enable_all()
         .build()
     {
@@ -135,7 +190,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(cfg)) {
+    match runtime.block_on(run(launch.cfg, launch.duplex_buffer_bytes)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("phaedrus: serve loop ended: {e}");
@@ -150,16 +205,40 @@ mod tests {
 
     #[test]
     fn parse_config_accepts_forms() {
-        let cfg = parse_config(&[]);
-        assert!(cfg.root.ends_with("research-feed-20261019"));
-        assert!(cfg.lupin_root.ends_with("revenue-alignment-20261019"));
-        let cfg = parse_config(&[
-            "--root".to_string(),
-            "/tmp/feed".to_string(),
-            "--lupin-root".to_string(),
-            "/tmp/lupin".to_string(),
-        ]);
-        assert_eq!(cfg.root, PathBuf::from("/tmp/feed"));
-        assert_eq!(cfg.lupin_root, PathBuf::from("/tmp/lupin"));
+        let file = FileConfig::default();
+        let launch = parse_config(&[], &file);
+        assert!(launch.cfg.root.ends_with("research-feed-20261019"));
+        assert!(launch.cfg.lupin_root.ends_with("revenue-alignment-20261019"));
+        assert_eq!(launch.duplex_buffer_bytes, config::DEFAULT_DUPLEX_BUFFER_BYTES);
+        assert_eq!(launch.worker_threads, config::DEFAULT_WORKER_THREADS);
+        let launch = parse_config(
+            &[
+                "--root".to_string(),
+                "/tmp/feed".to_string(),
+                "--lupin-root".to_string(),
+                "/tmp/lupin".to_string(),
+            ],
+            &file,
+        );
+        assert_eq!(launch.cfg.root, PathBuf::from("/tmp/feed"));
+        assert_eq!(launch.cfg.lupin_root, PathBuf::from("/tmp/lupin"));
+    }
+
+    #[test]
+    fn parse_config_file_layer_below_flags() {
+        let file = FileConfig {
+            root: Some(PathBuf::from("/file/feed")),
+            lupin_root: Some(PathBuf::from("/file/lupin")),
+            duplex_buffer_bytes: 4096,
+            worker_threads: 3,
+        };
+        let launch = parse_config(&[], &file);
+        assert_eq!(launch.cfg.root, PathBuf::from("/file/feed"));
+        assert_eq!(launch.cfg.lupin_root, PathBuf::from("/file/lupin"));
+        assert_eq!(launch.duplex_buffer_bytes, 4096);
+        assert_eq!(launch.worker_threads, 3);
+        let launch = parse_config(&["--root".to_string(), "/tmp/feed".to_string()], &file);
+        assert_eq!(launch.cfg.root, PathBuf::from("/tmp/feed"));
+        assert_eq!(launch.cfg.lupin_root, PathBuf::from("/file/lupin"));
     }
 }
